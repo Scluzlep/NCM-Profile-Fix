@@ -67,6 +67,16 @@ public final class ModuleEntry extends XposedModule {
         } catch (Throwable t) {
             Log.e(TAG, "Playlist preload hook unavailable; playback unchanged", t);
         }
+        try {
+            PlaylistQueueFix.install(this, param.getClassLoader());
+        } catch (Throwable t) {
+            Log.e(TAG, "Playlist queue hook unavailable; resize unchanged", t);
+        }
+        try {
+            PlaylistQueueFix.installServiceDiagnostics(this, param.getClassLoader());
+        } catch (Throwable t) {
+            Log.w(TAG, "Playlist service diagnostics unavailable", t);
+        }
     }
 
     private static boolean insideCommentParser() {
