@@ -62,6 +62,11 @@ public final class ModuleEntry extends XposedModule {
         } catch (Throwable t) {
             Log.e(TAG, "Hook installation failed; app left unchanged", t);
         }
+        try {
+            PlaylistLoadFix.install(this, param.getClassLoader());
+        } catch (Throwable t) {
+            Log.e(TAG, "Playlist preload hook unavailable; playback unchanged", t);
+        }
     }
 
     private static boolean insideCommentParser() {
