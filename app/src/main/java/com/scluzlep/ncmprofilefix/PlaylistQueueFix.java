@@ -17,28 +17,24 @@ final class PlaylistQueueFix {
     private static final String TAG = "NCMProfileFix";
     private static final String PREFIX = "com.netease.cloudmusic.";
     private static final String VERSION = "8.10.50";
-    // Confirmed by the v0.2.2 trace of a normal 1945-track playlist.
-    private static final int PLAYLIST_SOURCE = 1;
     private static final int LIMIT = 1000;
 
     static void install(XposedModule module, ClassLoader cl) throws ReflectiveOperationException {
         Class<?> base = Class.forName(PREFIX + "module.player.s0.b", false, cl);
         Class<?> bundle = Class.forName(PREFIX + "module.player.s0.h", false, cl);
         Class<?> extra = Class.forName(PREFIX + "meta.virtual.PlayExtraInfo", false, cl);
-        Class<?> together = Class.forName(PREFIX + "module.listentogether.b0", false, cl);
         Method resize = method(base, "e", List.class, int.class);
         Method prepare = method(base, "m0", Context.class);
         Method musics = method(bundle, "getMusics");
         Method source = method(bundle, "getPlayExtraInfo");
         Method sourceType = method(extra, "getSourceType");
-        Method isTogether = method(together, "m");
         if (resize.getReturnType() != Pair.class
                 || !java.lang.reflect.Modifier.isStatic(resize.getModifiers())
                 || !List.class.isAssignableFrom(prepare.getReturnType())) {
             throw new NoSuchMethodException("Unexpected queue preparation signatures");
         }
 
-        ThreadLocal<Boolean> ordinaryPlaylist = new ThreadLocal<>();
+        ThreadLocal<Boolean> supportedPlayback = new ThreadLocal<>();
 
         // e() receives the result of the native a4() privilege check.
         // Keep the list and its start index intact; do not change a4(),
@@ -47,8 +43,8 @@ final class PlaylistQueueFix {
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
                     Log.i(TAG, "Trace > s0.b.e input=" + PlaylistTrace.describe(chain.getArg(0))
-                            + " position=" + chain.getArg(1) + " eligible=" + ordinaryPlaylist.get());
-                    if (Boolean.TRUE.equals(ordinaryPlaylist.get())
+                            + " position=" + chain.getArg(1) + " eligible=" + supportedPlayback.get());
+                    if (Boolean.TRUE.equals(supportedPlayback.get())
                             && chain.getArg(0) instanceof List<?>) {
                         List<?> checked = (List<?>) chain.getArg(0);
                         int position = (Integer) chain.getArg(1);
@@ -66,7 +62,7 @@ final class PlaylistQueueFix {
         module.hook(prepare)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
-                    Boolean previous = ordinaryPlaylist.get();
+                    Boolean previous = supportedPlayback.get();
                     boolean eligible = false;
                     int input = -1;
                     Object sourceValue = null;
@@ -75,21 +71,16 @@ final class PlaylistQueueFix {
                         Object self = chain.getThisObject();
                         Object arg = chain.getArg(0);
                         if (self != null) actualType = self.getClass().getName();
-                        if (bundle.isInstance(self) && arg instanceof Context) {
+                        if (arg instanceof Context) {
                             Context context = (Context) arg;
+                            eligible = VERSION.equals(context.getPackageManager()
+                                    .getPackageInfo(context.getPackageName(), 0).versionName);
+                        }
+                        if (bundle.isInstance(self)) {
                             Object info = source.invoke(self);
                             List<?> tracks = (List<?>) musics.invoke(self);
                             input = tracks == null ? -1 : tracks.size();
                             sourceValue = info == null ? null : sourceType.invoke(info);
-                            if (info != null && tracks != null && tracks.size() > LIMIT
-                                    && Integer.valueOf(PLAYLIST_SOURCE).equals(sourceValue)
-                                    && insidePlaylistPlayback()
-                                    && VERSION.equals(context.getPackageManager()
-                                            .getPackageInfo(context.getPackageName(), 0).versionName)
-                                    && !Boolean.TRUE.equals(isTogether.invoke(null))) {
-                                eligible = true;
-                                input = tracks.size();
-                            }
                         }
                     } catch (Exception e) {
                         Log.w(TAG, "Queue preparation scope check failed; original behavior retained", e);
@@ -98,26 +89,18 @@ final class PlaylistQueueFix {
                     Log.i(TAG, "Trace > s0.b.m0 type=" + actualType + " input=" + input
                             + " source=" + (sourceValue instanceof Integer ? sourceValue : "unknown")
                             + " eligible=" + eligible);
-                    ordinaryPlaylist.set(eligible);
+                    supportedPlayback.set(eligible);
                     try {
                         Object result = chain.proceed();
                         Log.i(TAG, "Trace < s0.b.m0 input=" + input + " result="
                                 + PlaylistTrace.describe(result) + " eligible=" + eligible);
                         return result;
                     } finally {
-                        if (previous == null) ordinaryPlaylist.remove();
-                        else ordinaryPlaylist.set(previous);
+                        if (previous == null) supportedPlayback.remove();
+                        else supportedPlayback.set(previous);
                     }
                 });
-        Log.i(TAG, "Installed playlist queue resize hook (8.10.50 only)");
-    }
-
-    private static boolean insidePlaylistPlayback() {
-        for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
-            if ((PREFIX + "module.playlist.helper.q").equals(frame.getClassName())
-                    && "I".equals(frame.getMethodName())) return true;
-        }
-        return false;
+        Log.i(TAG, "Installed global playback queue resize hook (8.10.50 only)");
     }
 
     /**
