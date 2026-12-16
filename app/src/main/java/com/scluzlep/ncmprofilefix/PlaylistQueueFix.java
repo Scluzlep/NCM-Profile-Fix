@@ -45,6 +45,8 @@ final class PlaylistQueueFix {
         module.hook(resize)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
+                    Log.i(TAG, "Trace > s0.b.e input=" + PlaylistTrace.describe(chain.getArg(0))
+                            + " position=" + chain.getArg(1) + " eligible=" + ordinaryPlaylist.get());
                     if (Boolean.TRUE.equals(ordinaryPlaylist.get())
                             && chain.getArg(0) instanceof List<?>) {
                         List<?> checked = (List<?>) chain.getArg(0);
@@ -55,7 +57,9 @@ final class PlaylistQueueFix {
                             return new Pair<>(new ArrayList<>(checked), position);
                         }
                     }
-                    return chain.proceed();
+                    Object result = chain.proceed();
+                    Log.i(TAG, "Trace < s0.b.e result=" + PlaylistTrace.describe(result));
+                    return result;
                 });
 
         module.hook(prepare)
@@ -64,15 +68,20 @@ final class PlaylistQueueFix {
                     Boolean previous = ordinaryPlaylist.get();
                     boolean eligible = false;
                     int input = -1;
+                    Object sourceValue = null;
+                    String actualType = "null";
                     try {
                         Object self = chain.getThisObject();
                         Object arg = chain.getArg(0);
+                        if (self != null) actualType = self.getClass().getName();
                         if (bundle.isInstance(self) && arg instanceof Context) {
                             Context context = (Context) arg;
                             Object info = source.invoke(self);
                             List<?> tracks = (List<?>) musics.invoke(self);
+                            input = tracks == null ? -1 : tracks.size();
+                            sourceValue = info == null ? null : sourceType.invoke(info);
                             if (info != null && tracks != null && tracks.size() > LIMIT
-                                    && Integer.valueOf(PLAYLIST_SOURCE).equals(sourceType.invoke(info))
+                                    && Integer.valueOf(PLAYLIST_SOURCE).equals(sourceValue)
                                     && VERSION.equals(context.getPackageManager()
                                             .getPackageInfo(context.getPackageName(), 0).versionName)
                                     && !Boolean.TRUE.equals(isTogether.invoke(null))) {
@@ -84,13 +93,14 @@ final class PlaylistQueueFix {
                         Log.w(TAG, "Queue preparation scope check failed; original behavior retained", e);
                     }
 
+                    Log.i(TAG, "Trace > s0.b.m0 type=" + actualType + " input=" + input
+                            + " source=" + (sourceValue instanceof Integer ? sourceValue : "unknown")
+                            + " eligible=" + eligible);
                     ordinaryPlaylist.set(eligible);
                     try {
                         Object result = chain.proceed();
-                        if (eligible) {
-                            Log.i(TAG, "Playlist queue prepare: " + input + " -> "
-                                    + (result instanceof List<?> ? ((List<?>) result).size() : -1));
-                        }
+                        Log.i(TAG, "Trace < s0.b.m0 input=" + input + " result="
+                                + PlaylistTrace.describe(result) + " eligible=" + eligible);
                         return result;
                     } finally {
                         if (previous == null) ordinaryPlaylist.remove();
@@ -112,6 +122,7 @@ final class PlaylistQueueFix {
                 method(stub, "getDisplayPlayingMusicList"), "display");
         observe(module, method(service, "access$700"),
                 method(stub, "getPlayingMusicList"), "playing");
+        Log.i(TAG, "Installed playlist service diagnostics");
     }
 
     private static void observe(XposedModule module, Method inner, Method exposed, String name) {
