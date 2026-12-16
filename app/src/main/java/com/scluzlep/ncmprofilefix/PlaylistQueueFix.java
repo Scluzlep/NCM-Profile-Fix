@@ -17,7 +17,8 @@ final class PlaylistQueueFix {
     private static final String TAG = "NCMProfileFix";
     private static final String PREFIX = "com.netease.cloudmusic.";
     private static final String VERSION = "8.10.50";
-    private static final int PLAYLIST_SOURCE = 10;
+    // Confirmed by the v0.2.2 trace of a normal 1945-track playlist.
+    private static final int PLAYLIST_SOURCE = 1;
     private static final int LIMIT = 1000;
 
     static void install(XposedModule module, ClassLoader cl) throws ReflectiveOperationException {
@@ -82,6 +83,7 @@ final class PlaylistQueueFix {
                             sourceValue = info == null ? null : sourceType.invoke(info);
                             if (info != null && tracks != null && tracks.size() > LIMIT
                                     && Integer.valueOf(PLAYLIST_SOURCE).equals(sourceValue)
+                                    && insidePlaylistPlayback()
                                     && VERSION.equals(context.getPackageManager()
                                             .getPackageInfo(context.getPackageName(), 0).versionName)
                                     && !Boolean.TRUE.equals(isTogether.invoke(null))) {
@@ -108,6 +110,14 @@ final class PlaylistQueueFix {
                     }
                 });
         Log.i(TAG, "Installed playlist queue resize hook (8.10.50 only)");
+    }
+
+    private static boolean insidePlaylistPlayback() {
+        for (StackTraceElement frame : Thread.currentThread().getStackTrace()) {
+            if ((PREFIX + "module.playlist.helper.q").equals(frame.getClassName())
+                    && "I".equals(frame.getMethodName())) return true;
+        }
+        return false;
     }
 
     /**
@@ -149,7 +159,7 @@ final class PlaylistQueueFix {
                         Object result = chain.proceed();
                         if (result instanceof List<?>) {
                             int outer = ((List<?>) result).size();
-                            if (value[0] > LIMIT || outer > LIMIT) {
+                            if (value[0] >= 0 || outer >= LIMIT) {
                                 int oldInner = lastInner.getAndSet(value[0]);
                                 int oldOuter = lastOuter.getAndSet(outer);
                                 if (oldInner != value[0] || oldOuter != outer) {
