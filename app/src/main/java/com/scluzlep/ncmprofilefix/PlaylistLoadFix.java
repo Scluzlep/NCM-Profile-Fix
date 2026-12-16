@@ -1,6 +1,7 @@
 package com.scluzlep.ncmprofilefix;
 
 import android.app.Activity;
+import android.app.ProgressDialog;
 import android.os.Handler;
 import android.os.Looper;
 import android.util.Log;
@@ -10,6 +11,8 @@ import android.widget.Toast;
 import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
+import java.util.IdentityHashMap;
+import java.util.Map;
 import java.util.List;
 
 import io.github.libxposed.api.XposedInterface;
@@ -25,8 +28,13 @@ final class PlaylistLoadFix {
             videoPlaylist, together, fragmentMusicList, activity, view, resumed,
             adapter, updateAdapter, refresh, loadedAll, myPlaylist;
     private final Field loading;
-    // Accessed only on the UI thread.
-    private Request pending;
+    // UI-thread state. A loader has at most one native fetch in flight.
+    private final Map<Object, Request> running = new IdentityHashMap<>();
+    private Object visibleFragment;
+    private Object failedModel;
+    private final Runnable pageProbe = () -> {
+        if (visibleFragment != null) request(visibleFragment, false);
+    };
 
     private PlaylistLoadFix(ClassLoader cl) throws ReflectiveOperationException {
         Class<?> fragment = Class.forName(PREFIX + "fragment.PlayListFragment", false, cl);
@@ -63,18 +71,83 @@ final class PlaylistLoadFix {
 
     static void install(XposedModule module, ClassLoader cl) throws ReflectiveOperationException {
         PlaylistLoadFix fix = new PlaylistLoadFix(cl);
+        Class<?> fragment = fix.playAll.getDeclaringClass();
         module.hook(fix.playAll)
                 .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                 .intercept(chain -> {
                     if (Looper.myLooper() == Looper.getMainLooper()
-                            && fix.defer(chain.getThisObject())) {
-                        return null;
-                    }
+                            && fix.request(chain.getThisObject(), true)) return null;
                     return chain.proceed();
                 });
-        // Another native playlist playback request supersedes a silent preload.
-        // The deferred replay clears pending before it reaches this entry.
-        for (Method candidate : fix.playAll.getDeclaringClass().getDeclaredMethods()) {
+
+        // Page lifecycle and native data-ready signals. Optional: Play All
+        // still works if any page hook cannot be installed.
+        try {
+            module.hook(method(fragment, "onResume"))
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object result = chain.proceed();
+                        if (Looper.myLooper() == Looper.getMainLooper()) {
+                            fix.visibleFragment = chain.getThisObject();
+                            fix.failedModel = null;
+                            fix.scheduleProbe();
+                        }
+                        return result;
+                    });
+            module.hook(method(fragment, "onPause"))
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        if (Looper.myLooper() == Looper.getMainLooper()) {
+                            fix.leave(chain.getThisObject());
+                        }
+                        return chain.proceed();
+                    });
+            module.hook(method(fragment, "onDestroyView"))
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        if (Looper.myLooper() == Looper.getMainLooper()) {
+                            fix.leave(chain.getThisObject());
+                        }
+                        return chain.proceed();
+                    });
+        } catch (Throwable e) {
+            Log.w(TAG, "Playlist page lifecycle hooks incomplete; Play All fallback retained", e);
+        }
+        try {
+            module.hook(method(fragment, "Ne"))
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object result = chain.proceed();
+                        Object page = chain.getThisObject();
+                        fix.main.post(() -> {
+                            if (fix.visibleFragment == page) fix.scheduleProbe();
+                        });
+                        return result;
+                    });
+            module.hook(fix.updateAdapter)
+                    .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
+                    .intercept(chain -> {
+                        Object result = chain.proceed();
+                        Object updated = chain.getThisObject();
+                        fix.main.post(() -> {
+                            try {
+                                if (fix.visibleFragment != null
+                                        && fix.adapter.invoke(fix.visibleFragment) == updated) {
+                                    fix.scheduleProbe();
+                                }
+                            } catch (Exception e) {
+                                Log.w(TAG, "Playlist data-ready check failed", e);
+                            }
+                        });
+                        return result;
+                    });
+        } catch (Throwable e) {
+            Log.w(TAG, "Playlist data-ready hooks incomplete; Play All fallback retained", e);
+        }
+
+        // Native playback of another song invalidates any pending Play All
+        // intent, but does not abort the underlying page preload.
+        for (Method candidate : fragment.getDeclaredMethods()) {
             Class<?>[] args = candidate.getParameterTypes();
             if ("j7".equals(candidate.getName()) && args.length == 5
                     && args[0] == List.class && args[3] == boolean.class
@@ -82,52 +155,121 @@ final class PlaylistLoadFix {
                 module.hook(candidate)
                         .setExceptionMode(XposedInterface.ExceptionMode.PROTECTIVE)
                         .intercept(chain -> {
-                            if (Looper.myLooper() == Looper.getMainLooper()) fix.pending = null;
+                            if (Looper.myLooper() == Looper.getMainLooper()) fix.cancelPlayback();
                             return chain.proceed();
                         });
             }
         }
-        Log.i(TAG, "Installed silent playlist preload hook (8.10.50 only)");
+        Log.i(TAG, "Installed page playlist preload and Play All fallback (8.10.50 only)");
     }
 
-    private boolean defer(Object fragment) {
+    private void scheduleProbe() {
+        main.removeCallbacks(pageProbe);
+        // Let the first page render before starting the remaining fetch.
+        main.postDelayed(pageProbe, 250);
+    }
+
+    private void leave(Object fragment) {
+        if (visibleFragment == fragment) {
+            visibleFragment = null;
+            failedModel = null;
+            main.removeCallbacks(pageProbe);
+        }
+        for (Request request : running.values()) {
+            if (request.fragment == fragment) clearPlayback(request);
+        }
+    }
+
+    private void cancelPlayback() {
+        for (Request request : running.values()) clearPlayback(request);
+    }
+
+    private void clearPlayback(Request request) {
+        request.wantsPlayback = false;
+        ProgressDialog dialog = request.dialog;
+        request.dialog = null;
+        if (dialog != null && dialog.isShowing()) dialog.dismiss();
+    }
+
+    private void waitForPlayback(Request request) {
+        if (request.wantsPlayback) return;
+        cancelPlayback();
+        request.wantsPlayback = true;
+        try {
+            ProgressDialog dialog = new ProgressDialog(request.host);
+            dialog.setMessage("正在加载完整歌单…");
+            dialog.setIndeterminate(true);
+            dialog.setCancelable(true);
+            dialog.setCanceledOnTouchOutside(false);
+            dialog.setOnCancelListener(d -> {
+                if (request.dialog == dialog) {
+                    request.wantsPlayback = false;
+                    request.dialog = null;
+                    Log.i(TAG, "Play All cancelled; playlist preload continues");
+                }
+            });
+            request.dialog = dialog;
+            dialog.show();
+        } catch (RuntimeException e) {
+            request.dialog = null;
+            Log.w(TAG, "Unable to show playlist wait dialog", e);
+        }
+        Log.i(TAG, "Play All waiting for existing playlist preload");
+    }
+
+    private boolean request(Object fragment, boolean play) {
         try {
             Activity host = (Activity) activity.invoke(fragment);
             if (host == null || host.isFinishing() || host.isDestroyed()
                     || !Boolean.TRUE.equals(resumed.invoke(fragment))
                     || !"8.10.50".equals(host.getPackageManager()
-                            .getPackageInfo(host.getPackageName(), 0).versionName)) {
-                return false;
-            }
+                            .getPackageInfo(host.getPackageName(), 0).versionName)) return false;
             Object model = playlist.invoke(fragment);
             Object loader = helper.invoke(fragment);
-            if (pending != null) {
-                if (pending.fragment == fragment && pending.model == model
-                        && pending.loader == loader) return true;
-                // A different Play All request supersedes the previous one.
-                pending = null;
-            }
-            if (model == null || !normalHelper.isInstance(loader)
+            View currentView = (View) view.invoke(fragment);
+            if (model == null || currentView == null || !normalHelper.isInstance(loader)
                     || Boolean.TRUE.equals(videoPlaylist.invoke(null, model))
-                    || Boolean.TRUE.equals(together.invoke(null))) {
-                return false;
+                    || Boolean.TRUE.equals(together.invoke(null))) return false;
+
+            Request existing = running.get(loader);
+            if (existing != null) {
+                if (existing.fragment != fragment || existing.model != model
+                        || existing.view != currentView) {
+                    // Never attach a new page to a stale loader request.
+                    return false;
+                }
+                if (play) waitForPlayback(existing);
+                return play;
             }
+
             int total = (Integer) musicCount.invoke(model);
             List<?> tracks = (List<?>) musicList.invoke(model);
-            if (tracks == null || tracks.isEmpty() || total <= 1000) return false;
             List<?> displayed = (List<?>) fragmentMusicList.invoke(fragment);
+            if (tracks == null || tracks.isEmpty() || displayed == null || displayed.isEmpty()
+                    || total <= 1000) return false;
             if (tracks.size() >= total && displayed.size() >= total) return false;
+            if (!play && failedModel == model) return false;
+            if (play) failedModel = null;
 
-            Request request = new Request(fragment, model, loader, host, (View) view.invoke(fragment));
-            if (request.view == null) return false;
-            pending = request;
+            // The native model may already be full after leaving/re-entering a
+            // page. Reuse it without another request if only the adapter is stale.
+            if (tracks.size() >= total) {
+                applyFullList(fragment, model, new ArrayList<>(tracks), total);
+                return false; // Original click proceeds normally.
+            }
+            Request request = new Request(fragment, model, loader, host, currentView);
+            running.put(loader, request);
+            if (play) waitForPlayback(request);
+            Log.i(TAG, "Playlist preload started: " + tracks.size() + "/" + total
+                    + (play ? " (Play All fallback)" : " (page)"));
             try {
                 new Thread(() -> preload(request), "NCM-playlist-preload").start();
             } catch (RuntimeException | Error e) {
-                pending = null;
+                running.remove(loader);
+                clearPlayback(request);
                 throw e;
             }
-            return true;
+            return play;
         } catch (Exception e) {
             Log.e(TAG, "Unable to start playlist preload; original playback unchanged", e);
             return false;
@@ -163,16 +305,17 @@ final class PlaylistLoadFix {
     }
 
     private void finish(Request request, List<?> result, Throwable error) {
-        if (pending != request) return;
-        pending = null;
+        if (running.get(request.loader) != request) return;
+        running.remove(request.loader);
+        boolean play = request.wantsPlayback;
+        clearPlayback(request);
         try {
             if (request.host.isFinishing() || request.host.isDestroyed()
+                    || !Boolean.TRUE.equals(resumed.invoke(request.fragment))
                     || activity.invoke(request.fragment) != request.host
                     || view.invoke(request.fragment) != request.view
                     || playlist.invoke(request.fragment) != request.model
-                    || helper.invoke(request.fragment) != request.loader) {
-                return;
-            }
+                    || helper.invoke(request.fragment) != request.loader) return;
             if (error != null) throw new IllegalStateException("Native load failed", error);
             int total = (Integer) musicCount.invoke(request.model);
             List<?> tracks = (List<?>) musicList.invoke(request.model);
@@ -181,26 +324,30 @@ final class PlaylistLoadFix {
                 throw new IllegalStateException("Incomplete playlist: "
                         + (result == null ? 0 : result.size()) + "/" + total);
             }
-            // Same UI update used by the application's own full-load task.
-            updateAdapter.invoke(adapter.invoke(request.fragment),
-                    new ArrayList<>(result), myPlaylist.invoke(request.model));
-            loadedAll.invoke(request.fragment, true);
-            refresh.invoke(request.fragment);
-            List<?> displayed = (List<?>) fragmentMusicList.invoke(request.fragment);
-            if (displayed.size() < total) {
-                throw new IllegalStateException("Incomplete adapter: " + displayed.size() + "/" + total);
-            }
-            Log.i(TAG, "Playlist preload complete: " + displayed.size() + "/" + total);
-            if (Boolean.TRUE.equals(resumed.invoke(request.fragment))) {
-                // Re-enter the original method on the main thread. The loaded
-                // count now satisfies the hook and the original method runs.
+            applyFullList(request.fragment, request.model, result, total);
+            Log.i(TAG, "Playlist preload complete: " + total + "/" + total
+                    + (play ? " (play requested)" : " (silent)"));
+            if (play && Boolean.TRUE.equals(resumed.invoke(request.fragment))) {
                 playAll.invoke(request.fragment);
             }
         } catch (Exception e) {
-            Log.e(TAG, "Full playlist not started", e);
-            if (!request.host.isFinishing() && !request.host.isDestroyed()) {
+            failedModel = request.model;
+            Log.e(TAG, "Full playlist preload failed", e);
+            if (play && !request.host.isFinishing() && !request.host.isDestroyed()) {
                 Toast.makeText(request.host, "完整歌单加载失败，请重试", Toast.LENGTH_SHORT).show();
             }
+        }
+    }
+
+    private void applyFullList(Object fragment, Object model, List<?> result, int total)
+            throws ReflectiveOperationException {
+        updateAdapter.invoke(adapter.invoke(fragment),
+                new ArrayList<>(result), myPlaylist.invoke(model));
+        loadedAll.invoke(fragment, true);
+        refresh.invoke(fragment);
+        List<?> displayed = (List<?>) fragmentMusicList.invoke(fragment);
+        if (displayed == null || displayed.size() < total) {
+            throw new IllegalStateException("Incomplete playlist adapter");
         }
     }
 
@@ -222,6 +369,8 @@ final class PlaylistLoadFix {
         final Object fragment, model, loader;
         final Activity host;
         final View view;
+        boolean wantsPlayback;
+        ProgressDialog dialog;
 
         Request(Object fragment, Object model, Object loader, Activity host, View view) {
             this.fragment = fragment;
