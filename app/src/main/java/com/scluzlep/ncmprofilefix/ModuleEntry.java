@@ -62,7 +62,7 @@ public final class ModuleEntry extends XposedModule {
         } catch (Throwable t) {
             Log.e(TAG, "Hook installation failed; app left unchanged", t);
         }
-        Log.i(TAG, "Queue diagnostics v0.4.1 process=" + android.os.Process.myPid());
+        Log.i(TAG, "Queue diagnostics v0.4.2 process=" + android.os.Process.myPid());
         try {
             PlaylistLoadFix.install(this, param.getClassLoader());
         } catch (Throwable t) {

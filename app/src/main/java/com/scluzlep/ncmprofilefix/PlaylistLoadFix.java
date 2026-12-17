@@ -4,6 +4,7 @@ import android.app.Activity;
 import android.app.ProgressDialog;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.util.Log;
 import android.view.View;
 import android.widget.Toast;
@@ -22,6 +23,9 @@ import io.github.libxposed.api.XposedModule;
 final class PlaylistLoadFix {
     private static final String TAG = "NCMProfileFix";
     private static final String PREFIX = "com.netease.cloudmusic.";
+    private static final long BUSY_TIMEOUT_MS = 15000;
+    private static final long REQUEST_TIMEOUT_MS = 30000;
+    private static final long BUSY_POLL_MS = 100;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final Class<?> normalHelper;
     private final Method playAll, playlist, helper, loadAll, musicCount, musicList,
@@ -363,7 +367,13 @@ final class PlaylistLoadFix {
                     // Never attach a new page to a stale loader request.
                     return false;
                 }
-                if (play) waitForPlayback(existing, playback);
+                if (play) {
+                    if (existing.timedOut) {
+                        Toast.makeText(host, "歌单加载仍未结束，请稍后重试", Toast.LENGTH_SHORT).show();
+                    } else {
+                        waitForPlayback(existing, playback);
+                    }
+                }
                 return play;
             }
 
@@ -400,6 +410,7 @@ final class PlaylistLoadFix {
                     + (play ? (song ? " (single-song fallback)" : " (Play All fallback)") : " (page)"));
             try {
                 new Thread(() -> preload(request), "NCM-playlist-preload").start();
+                main.postDelayed(request.watchdog = () -> onTimeout(request), REQUEST_TIMEOUT_MS);
             } catch (RuntimeException | Error e) {
                 running.remove(loader);
                 clearPlayback(request);
@@ -412,29 +423,94 @@ final class PlaylistLoadFix {
         }
     }
 
+    private void onTimeout(Request request) {
+        if (running.get(request.loader) != request) return;
+        request.timedOut = true;
+        boolean play = request.playback != null;
+        clearPlayback(request);
+        // Keep the in-flight entry until the worker really exits. Never
+        // interrupt native code or start a second fetch against a stuck loader.
+        Log.w(TAG, "Playlist preload watchdog: " + request.phase + ", elapsed="
+                + (SystemClock.elapsedRealtime() - request.startedAt) + "ms");
+        if (play && !request.host.isFinishing() && !request.host.isDestroyed()) {
+            Toast.makeText(request.host, "歌单加载超时，请稍后重试", Toast.LENGTH_SHORT).show();
+        }
+    }
+
     private void preload(Request request) {
         List<?> result = null;
         Throwable failure = null;
+        boolean waited = false;
         try {
-            // The native p(false) method is synchronized and performs its own
-            // batched fetch, metadata reconciliation and original ordering.
-            synchronized (request.loader) {
-                if (loading.getBoolean(request.loader)) {
-                    throw new IllegalStateException("Native playlist loader is busy");
-                }
-                try {
-                    List<?> loaded = (List<?>) loadAll.invoke(request.loader, false);
-                    if (loaded != null) result = new ArrayList<>(loaded);
-                } finally {
-                    // Native ShuffleAllMusicTask.onError also clears this flag.
-                    if (loading.getBoolean(request.loader)) {
-                        loading.setBoolean(request.loader, false);
+            for (;;) {
+                request.phase = "waiting for loader monitor";
+                long waitStart = SystemClock.elapsedRealtime();
+                synchronized (request.loader) {
+                    long lockedAt = SystemClock.elapsedRealtime();
+                    long lockWait = lockedAt - waitStart;
+                    if (lockWait >= 100) {
+                        Log.i(TAG, "Playlist loader monitor acquired after " + lockWait + "ms");
+                    }
+                    boolean busy = loading.getBoolean(request.loader);
+                    int total = (Integer) musicCount.invoke(request.model);
+                    List<?> current = (List<?>) musicList.invoke(request.model);
+                    if (!busy && current != null && current.size() >= total && total > 0) {
+                        // Native loading may already have finished while we waited.
+                        result = new ArrayList<>(current);
+                        Log.i(TAG, "Playlist preload reused native result: "
+                                + result.size() + "/" + total);
+                        break;
+                    }
+                    if (!busy) {
+                        request.phase = "native full load";
+                        long fetchStart = SystemClock.elapsedRealtime();
+                        Log.i(TAG, "Playlist native load begin: model="
+                                + (current == null ? -1 : current.size()) + "/" + total
+                                + ", busy=false, waited="
+                                + (fetchStart - request.startedAt) + "ms");
+                        try {
+                            // p(false) takes the same monitor itself and clears
+                            // its flag on normal completion. Do not reset it
+                            // on success or while a different task owns it.
+                            List<?> loaded = (List<?>) loadAll.invoke(request.loader, false);
+                            if (loaded != null) result = new ArrayList<>(loaded);
+                        } catch (java.lang.reflect.InvocationTargetException e) {
+                            // Only this worker entered p() from an idle state,
+                            // and still holds its monitor. The app's own
+                            // ShuffleAllMusicTask.onError also clears this flag.
+                            if (loading.getBoolean(request.loader)) {
+                                loading.setBoolean(request.loader, false);
+                                Log.w(TAG, "Restored loading flag after own native load exception");
+                            }
+                            throw e;
+                        } finally {
+                            Log.i(TAG, "Playlist native load end: returned="
+                                    + (result == null ? -1 : result.size())
+                                    + ", busy=" + loading.getBoolean(request.loader)
+                                    + ", elapsed=" + (SystemClock.elapsedRealtime() - fetchStart)
+                                    + "ms");
+                        }
+                        break;
+                    }
+                    if (!waited) {
+                        waited = true;
+                        Log.i(TAG, "Playlist loader busy; waiting for native task: model="
+                                + (current == null ? -1 : current.size()) + "/" + total);
                     }
                 }
+                // Release the monitor before waiting so native completion
+                // can acquire it. No sleep or monitor acquisition on UI thread.
+                request.phase = "waiting for native loading flag";
+                if (SystemClock.elapsedRealtime() - request.startedAt >= BUSY_TIMEOUT_MS) {
+                    throw new IllegalStateException("Native playlist loader busy timeout; flag unchanged");
+                }
+                Thread.sleep(BUSY_POLL_MS);
             }
         } catch (Exception e) {
+            if (e instanceof InterruptedException) Thread.currentThread().interrupt();
             failure = e;
         }
+        request.phase = "posting completion";
         List<?> completed = result;
         Throwable error = failure;
         main.post(() -> finish(request, completed, error));
@@ -443,6 +519,11 @@ final class PlaylistLoadFix {
     private void finish(Request request, List<?> result, Throwable error) {
         if (running.get(request.loader) != request) return;
         running.remove(request.loader);
+        if (request.watchdog != null) main.removeCallbacks(request.watchdog);
+        Log.i(TAG, "Playlist preload worker finished: returned="
+                + (result == null ? -1 : result.size()) + ", elapsed="
+                + (SystemClock.elapsedRealtime() - request.startedAt)
+                + "ms, error=" + (error == null ? "none" : error.getClass().getSimpleName()));
         Playback playback = request.playback;
         boolean play = playback != null;
         clearPlayback(request);
@@ -452,16 +533,28 @@ final class PlaylistLoadFix {
                     || activity.invoke(request.fragment) != request.host
                     || view.invoke(request.fragment) != request.view
                     || playlist.invoke(request.fragment) != request.model
-                    || helper.invoke(request.fragment) != request.loader) return;
+                    || helper.invoke(request.fragment) != request.loader) {
+                Log.i(TAG, "Playlist preload completion ignored: page changed");
+                if (visibleFragment != null) scheduleProbe();
+                return;
+            }
             if (error != null) throw new IllegalStateException("Native load failed", error);
             int total = (Integer) musicCount.invoke(request.model);
             List<?> tracks = (List<?>) musicList.invoke(request.model);
+            List<?> displayed = (List<?>) fragmentMusicList.invoke(request.fragment);
+            Log.i(TAG, "Playlist preload counts: expected=" + total
+                    + ", returned=" + (result == null ? -1 : result.size())
+                    + ", model=" + (tracks == null ? -1 : tracks.size())
+                    + ", adapter=" + (displayed == null ? -1 : displayed.size()));
             if (result == null || result.isEmpty() || tracks == null
                     || tracks.size() < total || result.size() < total) {
-                throw new IllegalStateException("Incomplete playlist: "
-                        + (result == null ? 0 : result.size()) + "/" + total);
+                throw new IllegalStateException("Incomplete playlist: returned="
+                        + (result == null ? -1 : result.size())
+                        + ", model=" + (tracks == null ? -1 : tracks.size())
+                        + ", expected=" + total);
             }
-            applyFullList(request.fragment, request.model, result, total);
+            // Do not overwrite a newer full native list with a stale snapshot.
+            applyFullList(request.fragment, request.model, new ArrayList<>(tracks), total);
             Log.i(TAG, "Playlist preload complete: " + total + "/" + total
                     + (play ? " (play requested)" : " (silent)"));
             if (play && Boolean.TRUE.equals(resumed.invoke(request.fragment))) {
@@ -484,7 +577,8 @@ final class PlaylistLoadFix {
         refresh.invoke(fragment);
         List<?> displayed = (List<?>) fragmentMusicList.invoke(fragment);
         if (displayed == null || displayed.size() < total) {
-            throw new IllegalStateException("Incomplete playlist adapter");
+            throw new IllegalStateException("Incomplete playlist adapter: "
+                    + (displayed == null ? -1 : displayed.size()) + "/" + total);
         }
     }
 
@@ -513,6 +607,10 @@ final class PlaylistLoadFix {
         final View view;
         Playback playback;
         ProgressDialog dialog;
+        final long startedAt = SystemClock.elapsedRealtime();
+        volatile String phase = "scheduled";
+        boolean timedOut;
+        Runnable watchdog;
 
         Request(Object fragment, Object model, Object loader, Activity host, View view) {
             this.fragment = fragment;
